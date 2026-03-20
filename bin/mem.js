@@ -68,7 +68,7 @@ function parseArgs(args) {
 
 function usage() {
   console.log(`
-${c('mem', 'bold', 'cyan')} - Agent Memory Tools ${c('v0.2.1', 'dim')}
+${c('mem', 'bold', 'cyan')} - Agent Memory Tools ${c('v0.3.0', 'dim')}
 
 ${c('USAGE', 'bold')}
   mem <command> [options]
@@ -85,6 +85,9 @@ ${c('SEARCH & DISCOVERY', 'bold')}
       --to <date>         End date
       --tag <tag>         Filter by #tag
       --limit <n>         Max results
+      --fuzzy             Use fuzzy matching
+  ${c('fuzzy-search', 'green')} <query>    Fuzzy search with relevance scores
+      --from/--to/--tag/--limit/--min-score
   ${c('recent', 'green')} [n]              Show n most recent entries (default: 10)
   ${c('tags', 'green')}                    List all tags with counts
 
@@ -99,11 +102,24 @@ ${c('EXPORT & BACKUP', 'bold')}
   ${c('export', 'green')}                  Export memories to JSON
       --from/--to         Filter by date range
       --output <file>     Output file path
+  ${c('export-md', 'green')}               Export memories to Markdown
+      --from/--to         Filter by date range
+      --output <file>     Output file path
+      --title <text>      Export title
+  ${c('import', 'green')} <file>           Import memories from JSON or Markdown
+      --overwrite         Overwrite existing files
+      --dry-run           Preview without writing
   ${c('backup', 'green')}                  Create compressed backup (tar.gz)
       --output <file>     Output file path
   ${c('archive', 'green')}                 Archive and remove old memories
       --older-than <days> Days threshold (default: 90)
       --output <file>     Archive file path
+
+${c('MAINTENANCE', 'bold')}
+  ${c('cleanup', 'green')}                 Clean up empty files and duplicate entries
+      --dry-run           Preview without writing
+      --no-empty          Skip removing empty files
+      --no-duplicates     Skip deduplication
 
 ${c('DATE FORMATS', 'bold')}
   YYYY-MM-DD              Full date (2026-02-10)
@@ -120,9 +136,13 @@ ${c('ENVIRONMENT', 'bold')}
 ${c('EXAMPLES', 'bold')}
   mem add "Deployed new feature #work #deploy"
   mem search deploy --from -7 --to today
-  mem search --tag work --limit 20
+  mem search --tag work --limit 20 --fuzzy
+  mem fuzzy-search "deploy prod" --limit 10
   mem show yesterday
   mem export --from 2026-01-01 --output jan-memories.json
+  mem export-md --output memories.md --title "January Memories"
+  mem import memories.json --overwrite
+  mem cleanup --dry-run
   mem stats
 `);
 }
@@ -199,20 +219,23 @@ switch (command) {
       tags: opts.tag,
       limit: opts.limit ? parseInt(opts.limit) : null
     };
-    
+
     if (!query && !searchOpts.tags) {
       console.error(`${c('Error:', 'red')} No search query or --tag provided`);
-      console.log('Usage: mem search <query> [--from date] [--to date] [--tag tag] [--limit n]');
+      console.log('Usage: mem search <query> [--from date] [--to date] [--tag tag] [--limit n] [--fuzzy]');
       process.exit(1);
     }
-    
-    const results = mem.search(query, searchOpts);
-    
+
+    const results = opts.fuzzy
+      ? mem.fuzzySearch(query, searchOpts)
+      : mem.search(query, searchOpts);
+
     if (results.length === 0) {
       console.log(`No results found${query ? ` for "${query}"` : ''}`);
     } else {
-      console.log(`${c('Found', 'green')} ${c(String(results.length), 'bold')} ${c('result(s)', 'green')}${query ? ` for "${query}"` : ''}:\n`);
-      
+      const label = opts.fuzzy ? 'fuzzy result(s)' : 'result(s)';
+      console.log(`${c('Found', 'green')} ${c(String(results.length), 'bold')} ${c(label, 'green')}${query ? ` for "${query}"` : ''}:\n`);
+
       let currentDate = null;
       for (const r of results) {
         if (r.date !== currentDate) {
@@ -220,18 +243,53 @@ switch (command) {
           console.log(`${c('📅', 'yellow')} ${c(r.date, 'bold')}`);
           currentDate = r.date;
         }
-        
-        // Highlight query in results
+
         let text = r.text;
         if (query) {
           const regex = new RegExp(`(${query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
           text = text.replace(regex, c('$1', 'yellow', 'bold'));
         }
-        
-        // Highlight tags
         text = text.replace(/#([a-zA-Z][a-zA-Z0-9_-]*)/g, c('#$1', 'magenta'));
-        
-        console.log(`   ${c(`L${r.line}`, 'dim')} ${text}`);
+
+        const scorePart = r.score !== undefined ? ` ${c(`[${r.score}]`, 'dim')}` : '';
+        console.log(`   ${c(`L${r.line}`, 'dim')} ${text}${scorePart}`);
+      }
+    }
+    break;
+  }
+
+  case 'fuzzy-search': {
+    const query = positional.join(' ');
+    if (!query) {
+      console.error(`${c('Error:', 'red')} No search query provided`);
+      console.log('Usage: mem fuzzy-search <query> [--from date] [--to date] [--tag tag] [--limit n] [--min-score n]');
+      process.exit(1);
+    }
+
+    const fuzzyOpts = {
+      from: opts.from || opts.f,
+      to: opts.to || opts.t,
+      tags: opts.tag,
+      limit: opts.limit ? parseInt(opts.limit) : null,
+      minScore: opts['min-score'] ? parseFloat(opts['min-score']) : 0.3
+    };
+
+    const results = mem.fuzzySearch(query, fuzzyOpts);
+
+    if (results.length === 0) {
+      console.log(`No fuzzy matches found for "${query}"`);
+    } else {
+      console.log(`${c('Found', 'green')} ${c(String(results.length), 'bold')} ${c('fuzzy match(es)', 'green')} for "${query}":\n`);
+
+      let currentDate = null;
+      for (const r of results) {
+        if (r.date !== currentDate) {
+          if (currentDate) console.log('');
+          console.log(`${c('📅', 'yellow')} ${c(r.date, 'bold')}`);
+          currentDate = r.date;
+        }
+        let text = r.text.replace(/#([a-zA-Z][a-zA-Z0-9_-]*)/g, c('#$1', 'magenta'));
+        console.log(`   ${c(`L${r.line}`, 'dim')} ${text} ${c(`[score: ${r.score}]`, 'dim')}`);
       }
     }
     break;
@@ -367,7 +425,7 @@ switch (command) {
       output: opts.output || opts.o,
       format: opts.full ? 'full' : 'json'
     };
-    
+
     if (exportOpts.output) {
       const result = mem.export(exportOpts);
       console.log(`${c('✓', 'green')} Exported ${c(String(result.files), 'bold')} files to ${c(result.written, 'cyan')}`);
@@ -375,6 +433,73 @@ switch (command) {
     } else {
       const data = mem.export(exportOpts);
       console.log(JSON.stringify(data, null, 2));
+    }
+    break;
+  }
+
+  case 'export-md': {
+    const mdOpts = {
+      from: opts.from || opts.f,
+      to: opts.to || opts.t,
+      output: opts.output || opts.o,
+      title: opts.title || 'Memory Export'
+    };
+
+    if (mdOpts.output) {
+      const result = mem.exportMarkdown(mdOpts);
+      console.log(`${c('✓', 'green')} Exported ${c(String(result.files), 'bold')} files to ${c(result.written, 'cyan')}`);
+      console.log(`  Size: ${mem.formatBytes(result.size)}`);
+    } else {
+      const result = mem.exportMarkdown(mdOpts);
+      console.log(result.content);
+    }
+    break;
+  }
+
+  case 'import': {
+    const filePath = positional[0];
+    if (!filePath) {
+      console.error(`${c('Error:', 'red')} No file provided`);
+      console.log('Usage: mem import <file> [--overwrite] [--dry-run]');
+      process.exit(1);
+    }
+
+    try {
+      const result = mem.import(filePath, {
+        overwrite: !!opts.overwrite,
+        dryRun: !!opts['dry-run']
+      });
+      const prefix = opts['dry-run'] ? `${c('[DRY RUN]', 'yellow')} ` : '';
+      console.log(`${c('✓', 'green')} ${prefix}Import complete:`);
+      console.log(`  Imported: ${c(String(result.imported), 'bold')}`);
+      console.log(`  Skipped:  ${result.skipped}`);
+      if (result.errors.length > 0) {
+        console.log(`  Errors:   ${c(String(result.errors.length), 'red')}`);
+        result.errors.forEach(e => console.log(`    ${c(e.date || '?', 'dim')}: ${e.error}`));
+      }
+    } catch (e) {
+      console.error(`${c('Error:', 'red')} ${e.message}`);
+      process.exit(1);
+    }
+    break;
+  }
+
+  case 'cleanup': {
+    const cleanOpts = {
+      dryRun: !!opts['dry-run'],
+      removeEmpty: !opts['no-empty'],
+      removeDuplicates: !opts['no-duplicates']
+    };
+
+    const report = mem.cleanup(cleanOpts);
+    const prefix = cleanOpts.dryRun ? `${c('[DRY RUN]', 'yellow')} ` : '';
+    console.log(`${c('✓', 'green')} ${prefix}Cleanup complete:`);
+    console.log(`  Files processed:       ${report.filesProcessed}`);
+    console.log(`  Empty files removed:   ${c(String(report.emptyFilesRemoved), report.emptyFilesRemoved > 0 ? 'yellow' : 'dim')}`);
+    console.log(`  Duplicate entries removed: ${c(String(report.duplicateEntriesRemoved), report.duplicateEntriesRemoved > 0 ? 'yellow' : 'dim')}`);
+    if (report.errors.length > 0) {
+      console.log(`  Errors: ${c(String(report.errors.length), 'red')}`);
+      report.errors.forEach(e => console.log(`    ${e.file}: ${e.error}`));
     }
     break;
   }
@@ -423,7 +548,7 @@ switch (command) {
 
   case '--version':
   case '-v':
-    console.log('0.2.1');
+    console.log('0.3.0');
     break;
 
   default:
